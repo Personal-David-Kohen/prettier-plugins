@@ -1,178 +1,134 @@
-import * as path from "path";
+import { existsSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { createRequire } from "node:module";
 import { sortObjectKeys } from "./sort-objects";
 import type { Parser, ParserOptions, Plugin } from "prettier";
 
-type NullableParsers = Record<string, Parser | null>;
+const requireFromPlugin = createRequire(__filename);
 
-const parsers: NullableParsers = {
-  babel: null,
-  "babel-ts": null,
-  typescript: null,
+const isParser = (value: unknown): value is Parser<unknown> => {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  return (
+    "astFormat" in value &&
+    typeof value.astFormat === "string" &&
+    "parse" in value &&
+    typeof value.parse === "function" &&
+    "locStart" in value &&
+    typeof value.locStart === "function" &&
+    "locEnd" in value &&
+    typeof value.locEnd === "function"
+  );
 };
 
-function wrapParser(parser: Parser, parserName: string): Parser {
-  let wrapped: Parser;
-  wrapped = {
-    ...parser,
+const loadParser = (name: string): Parser<unknown> => {
+  const language = name === "typescript" ? name : "babel";
+  const prettierDirectory = dirname(requireFromPlugin.resolve("prettier"));
+  const modernPath = join(prettierDirectory, "plugins", `${language}.js`);
+  const legacyPath = join(prettierDirectory, `parser-${language}.js`);
+  const pluginPath = existsSync(modernPath) ? modernPath : legacyPath;
+  const loaded: unknown = requireFromPlugin(pluginPath);
 
-    preprocess(text: string, options: ParserOptions): string | Promise<string> {
-      const plugins = (options.plugins ?? []) as Plugin[];
-      const ownIndex = plugins.findIndex(
-        (plugin) => plugin.parsers?.[parserName] === wrapped,
-      );
-      const previous = plugins
-        .slice(0, ownIndex < 0 ? 0 : ownIndex)
+  if (typeof loaded !== "object" || loaded === null || !("parsers" in loaded)) {
+    throw new Error(`Invalid Prettier parser plugin: ${pluginPath}`);
+  }
+
+  const parserMap = loaded.parsers;
+
+  if (typeof parserMap !== "object" || parserMap === null) {
+    throw new Error(`Missing parsers in ${pluginPath}`);
+  }
+
+  const parser: unknown = Reflect.get(parserMap, name);
+
+  if (!isParser(parser)) {
+    throw new Error(`Invalid Prettier parser: ${name}`);
+  }
+
+  return parser;
+};
+
+type TParserCandidate = Parser<unknown> | (() => unknown);
+
+const getParser = (
+  plugin: Plugin<unknown> | string | URL,
+  name: string,
+): TParserCandidate | null => {
+  if (typeof plugin !== "object" || !("parsers" in plugin)) {
+    return null;
+  }
+
+  const candidate: unknown = plugin.parsers?.[name];
+
+  if (typeof candidate === "function") {
+    return () => candidate();
+  }
+
+  return isParser(candidate) ? candidate : null;
+};
+
+const wrapParser = (name: string): Parser<unknown> => {
+  const parser = loadParser(name);
+
+  const getPreviousParsers = (
+    options: ParserOptions<unknown>,
+  ): TParserCandidate[] => {
+    const candidates = options.plugins.map((plugin) => getParser(plugin, name));
+    const ownIndex = candidates.indexOf(wrapped);
+
+    return candidates
+      .slice(0, ownIndex < 0 ? 0 : ownIndex)
+      .filter((candidate): candidate is TParserCandidate => candidate !== null);
+  };
+
+  const wrapped: Parser<unknown> = {
+    ...parser,
+    preprocess: (text, options) => {
+      const previous = getPreviousParsers(options)
+        .filter(isParser)
         .reverse()
-        .map((plugin) => plugin.parsers?.[parserName])
-        .find((candidate) => typeof candidate?.preprocess === "function");
-      const prepared = previous?.preprocess
-        ? previous.preprocess(text, options)
-        : parser.preprocess
-          ? parser.preprocess(text, options)
-          : text;
+        .find((candidate) => typeof candidate.preprocess === "function");
+      const preprocessor = previous ?? parser;
+      const prepared = preprocessor.preprocess?.(text, options) ?? text;
+
       return prepared instanceof Promise
-        ? prepared.then(sortObjectKeys)
+        ? prepared.then((source) => sortObjectKeys(source))
         : sortObjectKeys(prepared);
     },
+    parse: (text, options, legacyOptions?: ParserOptions<unknown>) => {
+      // Use the active formatter's parser to match its printer's AST format.
+      const candidate =
+        getPreviousParsers(legacyOptions ?? options)[0] ?? parser;
+      const host = typeof candidate === "function" ? candidate() : candidate;
+      const parseWithHost = (hostParser: unknown): unknown => {
+        if (!isParser(hostParser)) {
+          throw new Error(`Invalid host Prettier parser: ${name}`);
+        }
+
+        return Reflect.apply(hostParser.parse, hostParser, [
+          text,
+          options,
+          legacyOptions,
+        ]);
+      };
+
+      return host instanceof Promise
+        ? host.then(parseWithHost)
+        : parseWithHost(host);
+    },
   };
+
   return wrapped;
-}
+};
 
-/**
- * Find the host project's prettier directory by scanning require.cache.
- * When Prettier loads our plugin, its own modules are already cached.
- * We find a prettier installation that is NOT our plugin's own prettier.
- */
-function findHostPrettierDir(): string | null {
-  const pluginRoot = path
-    .resolve(__dirname, "..")
-    .replace(/\\/g, "/")
-    .toLowerCase();
+export const parsers: Record<string, Parser<unknown>> = {
+  babel: wrapParser("babel"),
+  "babel-ts": wrapParser("babel-ts"),
+  typescript: wrapParser("typescript"),
+};
 
-  const candidates: string[] = [];
-
-  for (const key of Object.keys(require.cache)) {
-    const normalized = key.replace(/\\/g, "/").toLowerCase();
-
-    if (
-      normalized.includes("/node_modules/prettier/") &&
-      !normalized.startsWith(pluginRoot)
-    ) {
-      const match = key
-        .replace(/\\/g, "/")
-        .match(/(.+\/node_modules\/prettier)\//);
-      if (match && !candidates.includes(match[1])) {
-        candidates.push(match[1]);
-      }
-    }
-  }
-
-  if (candidates.length === 0) return null;
-
-  // Prefer candidates NOT inside .vscode/extensions/ or IDE directories
-  const projectCandidate = candidates.find((c) => {
-    const lower = c.toLowerCase();
-    return (
-      !lower.includes("/.vscode/") &&
-      !lower.includes("\\.vscode\\") &&
-      !lower.includes("/appdata/") &&
-      !lower.includes("\\appdata\\")
-    );
-  });
-
-  return projectCandidate || candidates[0];
-}
-
-/**
- * Try to require a parser plugin from the host's prettier first,
- * falling back to process.cwd() resolution, then local.
- */
-function tryRequireParser(
-  v2RelPath: string,
-  v3RelPath: string,
-): { parsers: Record<string, Parser> } | null {
-  // Method 1: Load from host prettier directory (found via require.cache)
-  const hostDir = findHostPrettierDir();
-  if (hostDir) {
-    // Try v2 path first (e.g., prettier/parser-typescript.js)
-    try {
-      return require(path.join(hostDir, v2RelPath));
-    } catch {}
-    // Try v3 path (e.g., prettier/plugins/typescript.js)
-    try {
-      return require(path.join(hostDir, v3RelPath));
-    } catch {}
-  }
-
-  // Method 2: Try process.cwd() resolution
-  for (const p of [`prettier/${v3RelPath}`, `prettier/${v2RelPath}`]) {
-    try {
-      const resolved = require.resolve(p, { paths: [process.cwd()] });
-      return require(resolved);
-    } catch {}
-  }
-
-  // Method 3: Local fallback (last resort)
-  for (const p of [`prettier/${v3RelPath}`, `prettier/${v2RelPath}`]) {
-    try {
-      return require(p);
-    } catch {}
-  }
-
-  return null;
-}
-
-function buildParsers(): void {
-  if (parsers["babel"] !== null) return;
-
-  // Load babel parsers (v2: parser-babel, v3: plugins/babel)
-  const babelPlugin = tryRequireParser("parser-babel", "plugins/babel");
-
-  if (babelPlugin) {
-    try {
-      if (babelPlugin.parsers?.["babel"]) {
-        parsers["babel"] = wrapParser(babelPlugin.parsers["babel"], "babel");
-      }
-      if (babelPlugin.parsers?.["babel-ts"]) {
-        parsers["babel-ts"] = wrapParser(
-          babelPlugin.parsers["babel-ts"],
-          "babel-ts",
-        );
-      }
-    } catch (err) {
-      console.warn("pyramid-object-keys: failed to wrap babel parsers:", err);
-    }
-  }
-
-  // Load TypeScript parser (v2: parser-typescript, v3: plugins/typescript)
-  const tsPlugin = tryRequireParser("parser-typescript", "plugins/typescript");
-
-  if (tsPlugin) {
-    try {
-      if (tsPlugin.parsers?.["typescript"]) {
-        parsers["typescript"] = wrapParser(
-          tsPlugin.parsers["typescript"],
-          "typescript",
-        );
-      }
-    } catch (err) {
-      console.warn(
-        "pyramid-object-keys: failed to wrap typescript parser:",
-        err,
-      );
-    }
-  }
-}
-
-buildParsers();
-
-const builtParsers: Record<string, Parser> = {};
-
-for (const [key, value] of Object.entries(parsers)) {
-  if (value !== null) builtParsers[key] = value;
-}
-
-const plugin: Plugin = { parsers: builtParsers };
+const plugin: Plugin<unknown> = { parsers };
 
 export default plugin;
-module.exports = plugin;

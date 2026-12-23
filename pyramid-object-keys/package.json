@@ -1,6 +1,6 @@
 {
   "name": "prettier-plugin-pyramid-object-keys",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Prettier plugin that arranges object keys, interface properties, and destructuring in pyramid order (shortest first, longest last)",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

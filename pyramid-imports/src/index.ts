@@ -1,62 +1,114 @@
-import { sortImports } from "./sort-imports";
+import { sortParsedImports } from "./sort-imports";
+import { isParser, loadParser } from "./prettier-parser";
 import type { Parser, ParserOptions, Plugin } from "prettier";
 
-type NullableParsers = Record<string, Parser | null>;
+type TParserCandidate = Parser<unknown> | (() => unknown);
 
-const parsers: NullableParsers = {
-  babel: null,
-  "babel-ts": null,
-  typescript: null,
+const getParser = (
+  plugin: Plugin<unknown> | string | URL,
+  name: string,
+): TParserCandidate | null => {
+  if (typeof plugin !== "object" || !("parsers" in plugin)) {
+    return null;
+  }
+
+  const candidate: unknown = plugin.parsers?.[name];
+
+  if (typeof candidate === "function") {
+    return () => candidate();
+  }
+
+  return isParser(candidate) ? candidate : null;
 };
 
-function wrapParser(parser: Parser): Parser {
-  return {
-    ...parser,
+const wrapParser = (name: string): Parser<unknown> => {
+  const parser = loadParser(name);
 
-    preprocess(text: string, options: ParserOptions): string | Promise<string> {
-      const sorted = sortImports(text, options.printWidth ?? 80);
+  const getPreviousParsers = (
+    options: ParserOptions<unknown>,
+  ): TParserCandidate[] => {
+    const candidates = options.plugins.map((plugin) => getParser(plugin, name));
+    const ownIndex = candidates.indexOf(wrapped);
 
-      if (typeof parser.preprocess === "function") {
-        return parser.preprocess(sorted, options);
+    return candidates
+      .slice(0, ownIndex < 0 ? 0 : ownIndex)
+      .filter((candidate): candidate is TParserCandidate => candidate !== null);
+  };
+
+  const withHostParser = <T>(
+    options: ParserOptions<unknown>,
+    run: (hostParser: Parser<unknown>) => T | Promise<T>,
+  ): T | Promise<T> => {
+    const candidate = getPreviousParsers(options)[0] ?? parser;
+    const host = typeof candidate === "function" ? candidate() : candidate;
+    const runWithHost = (hostParser: unknown): T | Promise<T> => {
+      if (!isParser(hostParser)) {
+        throw new Error(`Invalid host Prettier parser: ${name}`);
       }
 
-      return sorted;
+      return run(hostParser);
+    };
+
+    return host instanceof Promise ? host.then(runWithHost) : runWithHost(host);
+  };
+
+  const sortSource = (
+    source: string,
+    options: ParserOptions<unknown>,
+  ): string | Promise<string> =>
+    withHostParser(options, (hostParser) => {
+      const parseOptions = { ...options, originalText: source };
+      const ast: unknown = Reflect.apply(hostParser.parse, hostParser, [
+        source,
+        parseOptions,
+        parseOptions,
+      ]);
+      const sort = (parsedAst: unknown): string =>
+        sortParsedImports({
+          source,
+          ast: parsedAst,
+          parser: hostParser,
+          printWidth: options.printWidth ?? 80,
+        });
+
+      return ast instanceof Promise ? ast.then(sort) : sort(ast);
+    });
+
+  const wrapped: Parser<unknown> = {
+    ...parser,
+    preprocess: (text, options) => {
+      const previous = getPreviousParsers(options)
+        .filter(isParser)
+        .reverse()
+        .find((candidate) => typeof candidate.preprocess === "function");
+      const preprocessor = previous ?? parser;
+      const prepared = preprocessor.preprocess?.(text, options) ?? text;
+
+      return prepared instanceof Promise
+        ? prepared.then((source) => sortSource(source, options))
+        : sortSource(prepared, options);
+    },
+    parse: (text, options, legacyOptions?: ParserOptions<unknown>) => {
+      // Use the active formatter's parser to match its printer's AST format.
+      return withHostParser(legacyOptions ?? options, (hostParser) =>
+        Reflect.apply(hostParser.parse, hostParser, [
+          text,
+          options,
+          legacyOptions,
+        ]),
+      );
     },
   };
-}
 
-function buildParsers(): void {
-  if (parsers["babel"] !== null) return;
-  try {
-    const babelPlugin = require("prettier/plugins/babel") as {
-      parsers: Record<string, Parser>;
-    };
+  return wrapped;
+};
 
-    parsers["babel"] = wrapParser(babelPlugin.parsers["babel"]);
-    parsers["babel-ts"] = wrapParser(babelPlugin.parsers["babel-ts"]);
-  } catch (err) {
-    console.warn(err);
-  }
-  try {
-    const tsPlugin = require("prettier/plugins/typescript") as {
-      parsers: Record<string, Parser>;
-    };
+export const parsers: Record<string, Parser<unknown>> = {
+  babel: wrapParser("babel"),
+  "babel-ts": wrapParser("babel-ts"),
+  typescript: wrapParser("typescript"),
+};
 
-    parsers["typescript"] = wrapParser(tsPlugin.parsers["typescript"]);
-  } catch (err) {
-    console.log(err);
-  }
-}
-
-buildParsers();
-
-const builtParsers: Record<string, Parser> = {};
-
-for (const [key, value] of Object.entries(parsers)) {
-  if (value !== null) builtParsers[key] = value;
-}
-
-const plugin: Plugin = { parsers: builtParsers };
+const plugin: Plugin<unknown> = { parsers };
 
 export default plugin;
-module.exports = plugin;

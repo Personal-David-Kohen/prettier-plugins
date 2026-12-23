@@ -1,165 +1,265 @@
-enum SegmentType {
-  Other = "other",
-  Multi = "multi",
-  Single = "single",
+import type { Parser } from "prettier";
+import { loadParser } from "./prettier-parser";
+
+const AST_NODE_TYPES = {
+  FILE: "File",
+  IMPORT: "ImportDeclaration",
+  IMPORT_EQUALS: "TSImportEqualsDeclaration",
+  NAMED_IMPORT: "ImportSpecifier",
+} as const;
+
+interface ISourceRange {
+  end: number;
+  start: number;
 }
 
-type OtherSegment = { type: SegmentType.Other; text: string };
-type SingleSegment = { type: SegmentType.Single; line: string };
-type MultiSegment = { type: SegmentType.Multi; lines: string[] };
+interface IImportEntry extends ISourceRange {
+  text: string;
+  sortLength: number;
+  multiline: boolean;
+}
 
-type Segment = SingleSegment | MultiSegment | OtherSegment;
+interface ISortParsedImportsOptions {
+  ast: unknown;
+  source: string;
+  printWidth: number;
+  parser: Parser<unknown>;
+}
 
-const isCompleteImport = (trimmed: string): boolean => {
-  return (
-    /from\s+['"][^'"]*['"]/.test(trimmed) ||
-    /^import\s+['"][^'"]*['"]/.test(trimmed)
-  );
-};
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
 
-const isImportCloser = (trimmed: string): boolean => {
-  return /^[}\s]*from\s+['"][^'"]*['"]/.test(trimmed);
-};
-
-const isImportLine = (trimmed: string): boolean => {
-  return (
-    trimmed.startsWith("import ") ||
-    trimmed.startsWith("import{") ||
-    trimmed === "import"
-  );
-};
-
-const sortMultiInternal = (entry: MultiSegment): MultiSegment => {
-  const { lines } = entry;
-
-  if (lines.length <= 2) {
-    return entry;
+const getProgram = (ast: unknown): Record<string, unknown> | null => {
+  if (!isRecord(ast)) {
+    return null;
   }
 
-  const first = lines[0];
-  const last = lines[lines.length - 1];
+  if (ast.type === AST_NODE_TYPES.FILE) {
+    return isRecord(ast.program) ? ast.program : null;
+  }
 
-  const middle = lines
-    .slice(1, lines.length - 1)
+  return ast;
+};
+
+const getRange = (parser: Parser<unknown>, node: unknown): ISourceRange => ({
+  start: parser.locStart(node),
+  end: parser.locEnd(node),
+});
+
+const getComments = (ast: unknown, parser: Parser<unknown>): ISourceRange[] => {
+  if (!isRecord(ast) || !Array.isArray(ast.comments)) {
+    return [];
+  }
+
+  return ast.comments.map((comment: unknown) => getRange(parser, comment));
+};
+
+const getImportNodes = (ast: unknown): Record<string, unknown>[] => {
+  const program = getProgram(ast);
+
+  if (!program || !Array.isArray(program.body)) {
+    throw new Error("Expected a Prettier program with a statement body");
+  }
+
+  return program.body
+    .filter(isRecord)
+    .filter(
+      (node) =>
+        node.type === AST_NODE_TYPES.IMPORT ||
+        node.type === AST_NODE_TYPES.IMPORT_EQUALS,
+    );
+};
+
+const normalizedLength = (text: string): number =>
+  text.replace(/\s+/g, " ").trim().length;
+
+const getNamedSpecifiers = (
+  parser: Parser<unknown>,
+  node: Record<string, unknown>,
+): ISourceRange[] => {
+  if (!Array.isArray(node.specifiers)) {
+    return [];
+  }
+
+  return node.specifiers
+    .filter(isRecord)
+    .filter((specifier) => specifier.type === AST_NODE_TYPES.NAMED_IMPORT)
+    .map((specifier) => getRange(parser, specifier));
+};
+
+const sortSpecifierTexts = (
+  source: string,
+  specifiers: ISourceRange[],
+): string[] =>
+  specifiers
+    .map((specifier) => source.slice(specifier.start, specifier.end))
     .sort(
-      (a, b) =>
-        a.replace(/\s+/g, " ").trim().length -
-        b.replace(/\s+/g, " ").trim().length,
+      (first, second) => normalizedLength(first) - normalizedLength(second),
     );
 
-  return { type: SegmentType.Multi, lines: [first, ...middle, last] };
-};
+const expandNamedImports = (
+  options: ISortParsedImportsOptions,
+  node: Record<string, unknown>,
+): string => {
+  const { source, parser } = options;
+  const range = getRange(parser, node);
+  const declaration = source.slice(range.start, range.end);
+  const specifiers = getNamedSpecifiers(parser, node);
+  const hasMultipleBindings =
+    Array.isArray(node.specifiers) && node.specifiers.length > 1;
 
-function parseSegments(source: string, printWidth: number): Segment[] {
-  const lines = source.split("\n");
-  const segments: Segment[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
-
-    if (isImportLine(trimmed)) {
-      if (isCompleteImport(trimmed)) {
-        segments.push({ type: SegmentType.Single, line });
-        i++;
-        continue;
-      }
-
-      i++;
-      const collected: string[] = [line];
-
-      while (i < lines.length) {
-        collected.push(lines[i]);
-
-        if (isImportCloser(lines[i].trim())) {
-          i++;
-          break;
-        }
-
-        i++;
-      }
-
-      const normalized = collected.join(" ").replace(/\s+/g, " ").trim();
-      if (normalized.length <= printWidth) {
-        segments.push({ type: SegmentType.Single, line: normalized });
-      } else {
-        segments.push({ type: SegmentType.Multi, lines: collected });
-      }
-      continue;
-    }
-
-    const last = segments[segments.length - 1];
-    if (last?.type === "other") {
-      last.text += "\n" + line;
-    } else {
-      segments.push({ type: SegmentType.Other, text: line });
-    }
-    i++;
+  if (!hasMultipleBindings || specifiers.length === 0) {
+    return declaration;
   }
 
-  return segments;
-}
+  const opening = source.slice(range.start, specifiers[0].start).trimEnd();
+  const lastEnd = specifiers[specifiers.length - 1].end;
+  const closing = source
+    .slice(lastEnd, range.end)
+    .trimStart()
+    .replace(/^,\s*/, "");
+  const lines = sortSpecifierTexts(source, specifiers).map(
+    (text) => "  " + text,
+  );
 
-const sortKey = (entry: SingleSegment | MultiSegment): number => {
-  if (entry.type === SegmentType.Single) {
-    return entry.line.replace(/\s+/g, " ").trim().length;
-  }
-
-  return entry.lines[entry.lines.length - 1].replace(/\s+/g, " ").trim().length;
+  return [opening, lines.join(",\n"), closing].join("\n");
 };
 
-export const sortImports = (source: string, printWidth = 80): string => {
-  const segments = parseSegments(source, printWidth);
+const sortNamedImports = (
+  options: ISortParsedImportsOptions,
+  node: Record<string, unknown>,
+): string => {
+  const { source, parser } = options;
+  const range = getRange(parser, node);
+  const declaration = source.slice(range.start, range.end);
 
-  const importEntries = segments.filter(
-    (s): s is SingleSegment | MultiSegment =>
-      s.type === SegmentType.Single || s.type === SegmentType.Multi,
+  if (!declaration.includes("\n")) {
+    return expandNamedImports(options, node);
+  }
+
+  const specifiers = getNamedSpecifiers(parser, node);
+
+  if (specifiers.length < 2) {
+    return declaration;
+  }
+
+  const sortedTexts = sortSpecifierTexts(source, specifiers);
+  const pieces = specifiers.flatMap((specifier, index) => {
+    const previousEnd = specifiers[index - 1]?.end ?? range.start;
+
+    return [source.slice(previousEnd, specifier.start), sortedTexts[index]];
+  });
+
+  return (
+    pieces.join("") +
+    source.slice(specifiers[specifiers.length - 1].end, range.end)
+  );
+};
+
+const getTrailingCommentEnd = (
+  source: string,
+  range: ISourceRange,
+  comments: ISourceRange[],
+): number =>
+  comments.reduce((end, comment) => {
+    const followsImport = comment.start >= end;
+    const sameLine = /^[ \t]*$/.test(source.slice(end, comment.start));
+
+    return followsImport && sameLine ? comment.end : end;
+  }, range.end);
+
+const createImportEntry = (
+  options: ISortParsedImportsOptions,
+  node: Record<string, unknown>,
+): IImportEntry => {
+  const { source, parser, ast, printWidth } = options;
+  const range = getRange(parser, node);
+  const comments = getComments(ast, parser);
+  const hasInternalComment = comments.some(
+    (comment) => comment.start >= range.start && comment.end <= range.end,
+  );
+  const end = getTrailingCommentEnd(source, range, comments);
+  const trailingComment = source.slice(range.end, end);
+  const declaration = source.slice(range.start, range.end);
+  const flattened = declaration
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .join(" ");
+  const canFlatten = !hasInternalComment && !/\\\r?\n/.test(declaration);
+  const fitsOnOneLine =
+    normalizedLength(flattened + trailingComment) <= printWidth;
+  const formatDeclaration = (): string => {
+    if (hasInternalComment) {
+      return declaration;
+    }
+
+    if (canFlatten && fitsOnOneLine) {
+      return flattened;
+    }
+
+    return sortNamedImports(options, node);
+  };
+  const text = formatDeclaration();
+  const multiline = text.includes("\n");
+  const lines = text.split("\n");
+  const lastLine = lines[lines.length - 1];
+
+  return {
+    start: range.start,
+    end,
+    multiline,
+    text: text + trailingComment,
+    sortLength: normalizedLength(lastLine + trailingComment),
+  };
+};
+
+const sortEntries = (entries: IImportEntry[]): string => {
+  const sorted = [...entries].sort(
+    (first, second) => first.sortLength - second.sortLength,
+  );
+  const multiline = sorted.filter((entry) => entry.multiline);
+  const single = sorted.filter((entry) => !entry.multiline);
+  const singleBlock = single.map((entry) => entry.text).join("\n");
+
+  return [...multiline.map((entry) => entry.text), singleBlock]
+    .filter(Boolean)
+    .join("\n\n");
+};
+
+export const sortParsedImports = (
+  options: ISortParsedImportsOptions,
+): string => {
+  const { source, ast } = options;
+  const entries = getImportNodes(ast).map((node) =>
+    createImportEntry(options, node),
   );
 
-  const otherSegments = segments.filter(
-    (s): s is OtherSegment => s.type === SegmentType.Other,
-  );
-
-  if (importEntries.length === 0) {
+  if (entries.length === 0) {
     return source;
   }
 
-  const singles = importEntries.filter(
-    (s): s is SingleSegment => s.type === SegmentType.Single,
-  );
-
-  const multis = importEntries.filter(
-    (s): s is MultiSegment => s.type === SegmentType.Multi,
-  );
-
-  multis.sort((a, b) => sortKey(a) - sortKey(b));
-  singles.sort((a, b) => sortKey(a) - sortKey(b));
-
-  const sortedMultis = multis.map(sortMultiInternal);
-
-  const parts: string[] = [];
-
-  for (const m of sortedMultis) {
-    parts.push(m.lines.join("\n"));
-  }
-
-  if (singles.length > 0) {
-    parts.push(singles.map((s) => s.line).join("\n"));
-  }
-
-  let result = parts.join("\n\n");
-
-  const otherText = otherSegments
-    .map((s) => s.text)
+  const prefix = source.slice(0, entries[0].start);
+  const sorted = sortEntries(entries);
+  const remaining = entries
+    .map((entry, index) =>
+      source.slice(entry.end, entries[index + 1]?.start ?? source.length),
+    )
+    .filter((text) => text.trim())
     .join("\n")
-    .replace(/^\n+/, "");
+    .trimStart();
+  const body = remaining ? "\n\n" + remaining : "\n";
 
-  if (otherText.length > 0) {
-    result += "\n\n" + otherText;
-  } else {
-    result += "\n";
-  }
+  return prefix + sorted + body;
+};
 
-  return result;
+export const sortImports = (source: string, printWidth = 80): string => {
+  const parser = loadParser("typescript");
+  const options = { parser: "typescript", originalText: source };
+  const ast: unknown = Reflect.apply(parser.parse, parser, [
+    source,
+    options,
+    options,
+  ]);
+
+  return sortParsedImports({ source, printWidth, parser, ast });
 };

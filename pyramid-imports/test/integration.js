@@ -1,5 +1,6 @@
 "use strict";
 
+const assert = require("node:assert/strict");
 const prettier = require("prettier");
 const plugin = require("../dist/index");
 
@@ -53,6 +54,56 @@ async function main() {
   });
   if (secondPass !== result) {
     throw new Error("import formatting did not converge in one pass");
+  }
+
+  const source = [
+    "#!/usr/bin/env node",
+    'import fs from "node:fs";',
+    "import {",
+    "  loadCachedBrainSnapshot,",
+    "  refreshBrainSnapshot,",
+    "  type BrainSnapshot,",
+    "  type CommandRunner",
+    '} from "./snapshot-cache.js";',
+    "",
+    "const run = (): Promise<void> => Promise.resolve();",
+    "const data: Record<string, unknown> = {};",
+    "const example = `",
+    'import { pretend } from "./example";',
+    "const value: Promise<void> = Promise.resolve();",
+    "`;",
+    "",
+  ].join("\n");
+  for (const parser of ["typescript", "babel-ts"]) {
+    const options = {
+      parser,
+      plugins: [plugin],
+      printWidth: 40,
+      trailingComma: "none",
+    };
+    const formatted = await prettier.format(source, options);
+    assert.ok(formatted.startsWith("#!/usr/bin/env node\n"));
+    assert.match(
+      formatted,
+      /import \{\n  type BrainSnapshot,\n  type CommandRunner,\n  refreshBrainSnapshot,\n  loadCachedBrainSnapshot\n\} from "\.\/snapshot-cache\.js";/,
+    );
+    assert.match(formatted, /\(\): Promise<void>/);
+    assert.match(formatted, /Record<string, unknown>/);
+    assert.ok(
+      formatted.includes(
+        'import { pretend } from "./example";\nconst value: Promise<void> = Promise.resolve();',
+      ),
+    );
+    assert.equal(await prettier.format(formatted, options), formatted);
+
+    const longSingleLine =
+      'import { loadCachedBrainSnapshot, refreshBrainSnapshot, type BrainSnapshot, type CommandRunner } from "./snapshot-cache.js";\nimport fs from "node:fs";\n';
+    const wrapped = await prettier.format(longSingleLine, options);
+    assert.match(
+      wrapped,
+      /^import \{\n  type BrainSnapshot,\n  type CommandRunner,/,
+    );
+    assert.equal(await prettier.format(wrapped, options), wrapped);
   }
   console.log(
     "✓ Integration test passed — prettier ran with plugin successfully",

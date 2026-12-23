@@ -1,6 +1,6 @@
 {
   "name": "prettier-plugin-pyramid-imports",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "Prettier plugin that arranges JS/TS imports in pyramid order (shortest first, longest last)",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

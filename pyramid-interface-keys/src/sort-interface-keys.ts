@@ -60,6 +60,7 @@ function splitMembers(body: string): Member[] | null {
   const members: Member[] = [];
   let start = 0;
   let depth = 0;
+  const state = { typeArgumentDepth: 0 };
   for (let i = 0; i < body.length; i++) {
     const char = body[i];
     if (char === '"' || char === "'" || char === "`") {
@@ -78,9 +79,17 @@ function splitMembers(body: string): Member[] | null {
       i = end + 1;
       continue;
     }
-    if (char === "{" || char === "(" || char === "[") depth++;
+    const isArrow = char === ">" && body[i - 1] === "=";
+    if (char === "<") state.typeArgumentDepth++;
+    else if (char === ">" && !isArrow && state.typeArgumentDepth > 0)
+      state.typeArgumentDepth--;
+    else if (char === "{" || char === "(" || char === "[") depth++;
     else if (char === "}" || char === ")" || char === "]") depth--;
-    else if (depth === 0 && (char === ";" || char === ",")) {
+    else if (
+      depth === 0 &&
+      state.typeArgumentDepth === 0 &&
+      (char === ";" || char === ",")
+    ) {
       members.push({
         text: body.slice(start, i),
         separator: char,
@@ -90,7 +99,22 @@ function splitMembers(body: string): Member[] | null {
     }
   }
   const tail = body.slice(start);
-  if (tail.trim()) return null;
+  const tailText = tail.trim();
+  const hasTail = tailText.length > 0;
+  const isInline = !body.includes("\n");
+  const isBalanced = depth === 0 && state.typeArgumentDepth === 0;
+  const startsWithComment =
+    tailText.startsWith("/*") || tailText.startsWith("//");
+  const canIncludeTail = isInline && isBalanced && !startsWithComment;
+
+  if (hasTail && !canIncludeTail) {
+    return null;
+  }
+
+  if (hasTail) {
+    members.push({ text: tail, separator: ";", order: members.length });
+  }
+
   return members.length > 1 ? members : null;
 }
 

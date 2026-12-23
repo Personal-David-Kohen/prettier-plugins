@@ -22,6 +22,32 @@ assert.equal(sortInterfaceKeys(input), expected);
 assert.equal(sortInterfaceKeys(expected), expected);
 assert.equal(
   sortInterfaceKeys(
+    `interface IEventOutboxCreationAttributes {
+  payload: Record<string, unknown>;
+  id: string;
+  createdAt?: Date;
+}`,
+  ),
+  `interface IEventOutboxCreationAttributes {
+  id: string;
+  createdAt?: Date;
+  payload: Record<string, unknown>;
+}`,
+);
+assert.equal(
+  sortInterfaceKeys(
+    `interface IHandlerRegistry {
+  handlers: Map<() => void, string>;
+  id: string;
+}`,
+  ),
+  `interface IHandlerRegistry {
+  id: string;
+  handlers: Map<() => void, string>;
+}`,
+);
+assert.equal(
+  sortInterfaceKeys(
     `interface Props extends Record<string, { value: string }> {
   longestProperty: string;
   id: number;
